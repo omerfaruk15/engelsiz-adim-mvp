@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_tts/flutter_tts.dart';
@@ -38,6 +39,8 @@ class _HomeScreenState extends State<HomeScreen> {
   final FlutterTts _tts = FlutterTts();
   final TextEditingController _descController = TextEditingController();
 
+  Timer? _trackingTimer;
+
   bool _isHealthy = false;
   bool _isOfflineCache = false;
   bool _isLoading = false;
@@ -48,12 +51,17 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _vibrationEnabled = true;
   bool _hideExpiredTemporary = true;
   bool _onlyTrustedObstacles = false;
+  bool _liveTrackingEnabled = false;
+  bool _highContrastMode = false;
+  int _sessionReportsCount = 0;
+  int _sessionVerificationsCount = 0;
   String? _statusMessage;
   String? _locationStatus;
   DateTime? _lastSyncedAt;
   List<Obstacle> _obstacles = [];
   List<Obstacle> _cachedObstacles = [];
   final Map<int, double> _distancesM = {};
+  final Map<int, double> _previousDistancesM = {};
   final Map<int, DateTime> _lastAlertAt = {};
   final Map<int, DateTime> _temporaryObservedAt = {};
 
@@ -64,6 +72,7 @@ class _HomeScreenState extends State<HomeScreen> {
   final double _minTrustThreshold = 0.25;
   final Duration _alertCooldown = const Duration(seconds: 25);
   final Duration _temporaryTtl = const Duration(hours: 24);
+  final Duration _trackingInterval = const Duration(seconds: 10);
 
   String _selectedType = 'broken_sidewalk';
   String? _filterType;
@@ -83,9 +92,21 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    _trackingTimer?.cancel();
     _tts.stop();
     _descController.dispose();
     super.dispose();
+  }
+
+  void _setLiveTracking(bool enabled) {
+    _trackingTimer?.cancel();
+    setState(() => _liveTrackingEnabled = enabled);
+    if (enabled) {
+      _trackingTimer = Timer.periodic(_trackingInterval, (_) {
+        if (!mounted || _isLoading || _isLocating) return;
+        _fetchCurrentLocation(refreshAfter: false);
+      });
+    }
   }
 
   Future<void> _initTts() async {
@@ -115,6 +136,24 @@ class _HomeScreenState extends State<HomeScreen> {
     final last = _lastAlertAt[obstacleId];
     if (last == null) return true;
     return now.difference(last) >= _alertCooldown;
+  }
+
+  String _approachTrend(int obstacleId) {
+    final current = _distancesM[obstacleId];
+    final previous = _previousDistancesM[obstacleId];
+    if (current == null || previous == null) return 'Sabit';
+    final diff = current - previous;
+    if (diff < -1.0) return 'Yaklaşıyorsun';
+    if (diff > 1.0) return 'Uzaklaşıyorsun';
+    return 'Sabit';
+  }
+
+  double _priorityScore(Obstacle item) {
+    final dist = _distanceFor(item);
+    final nearBonus = dist <= _alertThresholdM ? 1000.0 : 0.0;
+    final approachingBonus = _approachTrend(item.id) == 'Yaklaşıyorsun' ? 50.0 : 0.0;
+    final trustBonus = item.trustScore * 20.0;
+    return nearBonus + approachingBonus + trustBonus - dist;
   }
 
   void _syncTemporaryLifecycles(DateTime now) {
@@ -171,7 +210,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   List<Obstacle> get _visibleObstacles {
     final now = DateTime.now();
-    return _obstacles.where((item) {
+    final filtered = _obstacles.where((item) {
       if (_filterType != null && item.obstacleType != _filterType) {
         return false;
       }
@@ -183,6 +222,8 @@ class _HomeScreenState extends State<HomeScreen> {
       }
       return true;
     }).toList();
+    filtered.sort((a, b) => _priorityScore(b).compareTo(_priorityScore(a)));
+    return filtered;
   }
 
   Future<void> _announceNearbyObstacles() async {
@@ -198,8 +239,10 @@ class _HomeScreenState extends State<HomeScreen> {
         _lastAlertAt[item.id] = now;
         await _vibrateAlert();
         final meters = dist.round();
+        final trend = _approachTrend(item.id);
+        final trendText = trend == 'Yaklaşıyorsun' ? 'Yaklaşıyorsun, ' : '';
         await _speak(
-          'Dikkat, $meters metre ileride ${_typeLabel(item.obstacleType)} var.',
+          'Dikkat, ${trendText}$meters metre ileride ${_typeLabel(item.obstacleType)} var.',
         );
         break;
       }
@@ -245,6 +288,11 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _recalculateDistances() {
+    if (_distancesM.isNotEmpty) {
+      _previousDistancesM
+        ..clear()
+        ..addAll(_distancesM);
+    }
     final nextMap = <int, double>{};
     for (final item in _obstacles) {
       nextMap[item.id] = Geolocator.distanceBetween(
@@ -427,6 +475,7 @@ class _HomeScreenState extends State<HomeScreen> {
       await _refreshAll();
       if (mounted) {
         setState(() {
+          _sessionReportsCount += 1;
           _statusMessage =
               'PostgreSQL kaydı tamam (${_typeLabel(typeToSend)} • ${_lat.toStringAsFixed(5)}, ${_lon.toStringAsFixed(5)}).';
         });
@@ -452,7 +501,10 @@ class _HomeScreenState extends State<HomeScreen> {
       await _api.verifyObstacle(obstacleId: obstacleId, outcome: outcome);
       await _refreshAll();
       if (mounted) {
-        setState(() => _statusMessage = 'Teyit kaydedildi: ${_outcomeLabel(outcome)}.');
+        setState(() {
+          _sessionVerificationsCount += 1;
+          _statusMessage = 'Teyit kaydedildi: ${_outcomeLabel(outcome)}.';
+        });
       }
     } catch (e) {
       if (mounted) {
@@ -479,6 +531,7 @@ class _HomeScreenState extends State<HomeScreen> {
           alertThresholdM: _alertThresholdM,
           trustLabel: _trustLabel,
           previewTrustAfter: _previewTrustAfter,
+          highContrastMode: _highContrastMode,
           onVerify: (obstacleId, outcome) => _sendVerify(obstacleId, outcome),
         ),
       ),
@@ -495,354 +548,440 @@ class _HomeScreenState extends State<HomeScreen> {
     final lowTrustCount = _obstacles
         .where((item) => item.trustScore < _minTrustThreshold)
         .length;
+    final highTrustCount = _obstacles
+        .where((item) => item.trustScore >= 0.75)
+        .length;
     final nearbyCount = visibleList
         .where((item) => _distanceFor(item) <= _alertThresholdM)
         .length;
+    final nearestDist = visibleList.isEmpty
+        ? null
+        : visibleList
+            .map(_distanceFor)
+            .reduce((a, b) => a < b ? a : b);
 
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('Engelsiz Adım — 20. Gün'),
-        actions: [
-          IconButton(
-            onPressed:
-                visibleList.isEmpty ? null : () => _openVerifyScreen(),
-            icon: const Icon(Icons.fact_check),
-            tooltip: 'Teyit Ekranı',
-          ),
-          IconButton(
-            onPressed: () {
-              setState(() => _vibrationEnabled = !_vibrationEnabled);
-              if (_vibrationEnabled) {
-                _vibrateAlert();
-              }
-            },
-            icon: Icon(
-              _vibrationEnabled ? Icons.vibration : Icons.mobile_off,
+    final bgColor = _highContrastMode ? Colors.black : null;
+    final fgColor = _highContrastMode ? Colors.white : null;
+    final cardColor = _highContrastMode ? const Color(0xFF1A1A1A) : null;
+    final nearCardColor =
+        _highContrastMode ? const Color(0xFF3B2300) : Colors.orange.shade50;
+    final expiredCardColor =
+        _highContrastMode ? const Color(0xFF262626) : Colors.grey.shade200;
+
+    return Theme(
+      data: Theme.of(context).copyWith(
+        scaffoldBackgroundColor: bgColor,
+        colorScheme: _highContrastMode
+            ? Theme.of(context).colorScheme.copyWith(
+                  brightness: Brightness.dark,
+                  primary: Colors.amber,
+                  onPrimary: Colors.black,
+                  surface: const Color(0xFF1A1A1A),
+                  onSurface: Colors.white,
+                )
+            : Theme.of(context).colorScheme,
+        textTheme: Theme.of(context).textTheme.apply(
+              bodyColor: fgColor,
+              displayColor: fgColor,
+              fontSizeFactor: _highContrastMode ? 1.12 : 1.0,
             ),
-            tooltip: _vibrationEnabled ? 'Titreşimi Kapat' : 'Titreşimi Aç',
-          ),
-          IconButton(
-            onPressed: () {
-              final next = !_voiceEnabled;
-              setState(() => _voiceEnabled = next);
-              if (next) {
-                _speak('Sesli uyarı aktif.');
-              } else {
-                _tts.stop();
-              }
-            },
-            icon: Icon(_voiceEnabled ? Icons.volume_up : Icons.volume_off),
-            tooltip: _voiceEnabled ? 'Sesli Uyarıyı Kapat' : 'Sesli Uyarıyı Aç',
-          ),
-          IconButton(
-            onPressed: (_isLoading || _isLocating)
-                ? null
-                : () => _fetchCurrentLocation(refreshAfter: true),
-            icon: const Icon(Icons.my_location),
-            tooltip: 'Konumu Güncelle',
-          ),
-          IconButton(
-            onPressed: _isLoading ? null : _refreshAll,
-            icon: const Icon(Icons.refresh),
-            tooltip: 'Yenile',
-          ),
-        ],
       ),
-      body: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(
-                  _isHealthy
-                      ? Icons.check_circle
-                      : (_isOfflineCache ? Icons.cloud_off : Icons.error),
-                  color: _isHealthy
-                      ? Colors.green
-                      : (_isOfflineCache ? Colors.amber.shade800 : Colors.red),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    _isHealthy
-                        ? 'Backend & PostgreSQL Bağlı (Son: ${_formatSyncTime(_lastSyncedAt)})'
-                        : (_isOfflineCache
-                            ? 'Çevrimdışı Önbellek (Son: ${_formatSyncTime(_lastSyncedAt)})'
-                            : 'Backend Bağlantısı Yok'),
-                    style: const TextStyle(fontWeight: FontWeight.bold),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 6),
-            Text(
-              'Enlem: ${_lat.toStringAsFixed(6)} | Boylam: ${_lon.toStringAsFixed(6)} | Yarıçap: ${_radiusM.toInt()} m',
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-            if (_locationStatus != null) ...[
-              const SizedBox(height: 4),
-              Text(
-                _locationStatus!,
-                style: Theme.of(context).textTheme.bodySmall,
+      child: Scaffold(
+        appBar: AppBar(
+          title: const Text('Engelsiz Adım — 25. Gün'),
+          actions: [
+            IconButton(
+              onPressed: () {
+                final next = !_highContrastMode;
+                setState(() => _highContrastMode = next);
+                if (next && _voiceEnabled) {
+                  _speak('Yüksek kontrast modu açıldı.');
+                }
+              },
+              icon: Icon(
+                _highContrastMode ? Icons.contrast : Icons.accessibility_new,
               ),
-            ],
-            const SizedBox(height: 4),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Expanded(
-                  child: Text(
-                    'Liste: ${visibleList.length} | Yakın (${_alertThresholdM.toInt()} m): $nearbyCount | '
-                    'Düşük güven: $lowTrustCount | Geçici dolan: $expiredCount',
-                    style: TextStyle(
-                      fontWeight: FontWeight.w600,
-                      color: nearbyCount > 0
-                          ? Colors.deepOrange.shade800
-                          : Colors.teal.shade800,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                OutlinedButton.icon(
-                  onPressed:
-                      visibleList.isEmpty ? null : () => _openVerifyScreen(),
-                  icon: const Icon(Icons.fact_check, size: 18),
-                  label: const Text('Hâlâ Orada mı?'),
-                ),
-              ],
+              tooltip: _highContrastMode
+                  ? 'Yüksek Kontrastı Kapat'
+                  : 'Yüksek Kontrastı Aç',
             ),
-            const SizedBox(height: 6),
-            SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
+            IconButton(
+              onPressed: () => _setLiveTracking(!_liveTrackingEnabled),
+              icon: Icon(
+                _liveTrackingEnabled ? Icons.radar : Icons.location_searching,
+              ),
+              tooltip: _liveTrackingEnabled
+                  ? 'Canlı Takibi Kapat (${_trackingInterval.inSeconds}sn)'
+                  : 'Canlı Takibi Aç (${_trackingInterval.inSeconds}sn)',
+            ),
+            IconButton(
+              onPressed:
+                  visibleList.isEmpty ? null : () => _openVerifyScreen(),
+              icon: const Icon(Icons.fact_check),
+              tooltip: 'Teyit Ekranı',
+            ),
+            IconButton(
+              onPressed: () {
+                setState(() => _vibrationEnabled = !_vibrationEnabled);
+                if (_vibrationEnabled) {
+                  _vibrateAlert();
+                }
+              },
+              icon: Icon(
+                _vibrationEnabled ? Icons.vibration : Icons.mobile_off,
+              ),
+              tooltip: _vibrationEnabled ? 'Titreşimi Kapat' : 'Titreşimi Aç',
+            ),
+            IconButton(
+              onPressed: () {
+                final next = !_voiceEnabled;
+                setState(() => _voiceEnabled = next);
+                if (next) {
+                  _speak('Sesli uyarı aktif.');
+                } else {
+                  _tts.stop();
+                }
+              },
+              icon: Icon(_voiceEnabled ? Icons.volume_up : Icons.volume_off),
+              tooltip: _voiceEnabled ? 'Sesli Uyarıyı Kapat' : 'Sesli Uyarıyı Aç',
+            ),
+            IconButton(
+              onPressed: (_isLoading || _isLocating)
+                  ? null
+                  : () => _fetchCurrentLocation(refreshAfter: true),
+              icon: const Icon(Icons.my_location),
+              tooltip: 'Konumu Güncelle',
+            ),
+            IconButton(
+              onPressed: _isLoading ? null : _refreshAll,
+              icon: const Icon(Icons.refresh),
+              tooltip: 'Yenile',
+            ),
+          ],
+        ),
+        body: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
                 children: [
-                  ChoiceChip(
-                    label: const Text('Tümü'),
-                    selected: _filterType == null,
-                    onSelected: (_) => setState(() => _filterType = null),
+                  Icon(
+                    _isHealthy
+                        ? Icons.check_circle
+                        : (_isOfflineCache ? Icons.cloud_off : Icons.error),
+                    color: _isHealthy
+                        ? Colors.green
+                        : (_isOfflineCache
+                            ? (_highContrastMode ? Colors.amber : Colors.amber.shade800)
+                            : (_highContrastMode ? Colors.redAccent : Colors.red)),
                   ),
                   const SizedBox(width: 8),
-                  ..._obstacleTypes.map(
-                    (type) => Padding(
-                      padding: const EdgeInsets.only(right: 8),
-                      child: ChoiceChip(
-                        label: Text(_typeLabel(type)),
-                        selected: _filterType == type,
-                        onSelected: (_) => setState(
-                          () => _filterType = _filterType == type ? null : type,
-                        ),
-                      ),
+                  Expanded(
+                    child: Text(
+                      _isHealthy
+                          ? 'Backend & PostgreSQL Bağlı (Son: ${_formatSyncTime(_lastSyncedAt)})'
+                          : (_isOfflineCache
+                              ? 'Çevrimdışı Önbellek (Son: ${_formatSyncTime(_lastSyncedAt)})'
+                              : 'Backend Bağlantısı Yok'),
+                      style: const TextStyle(fontWeight: FontWeight.bold),
                     ),
                   ),
                 ],
               ),
-            ),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                TextButton(
-                  onPressed: () => setState(
-                    () => _onlyTrustedObstacles = !_onlyTrustedObstacles,
-                  ),
-                  child: Text(
-                    _onlyTrustedObstacles
-                        ? 'Tüm Güven Puanlarını Göster'
-                        : 'Sadece Güvenilir (${_minTrustThreshold.toStringAsFixed(2)}+)',
-                  ),
-                ),
-                TextButton(
-                  onPressed: () => setState(
-                    () => _hideExpiredTemporary = !_hideExpiredTemporary,
-                  ),
-                  child: Text(
-                    _hideExpiredTemporary
-                        ? 'Süresi Dolanları Göster'
-                        : 'Süresi Dolanları Gizle',
-                  ),
+              const SizedBox(height: 6),
+              Text(
+                'Enlem: ${_lat.toStringAsFixed(6)} | Boylam: ${_lon.toStringAsFixed(6)} | '
+                'Takip: ${_liveTrackingEnabled ? '${_trackingInterval.inSeconds}sn Açık' : 'Kapalı'} | '
+                'Kontrast: ${_highContrastMode ? 'Yüksek' : 'Standart'}',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              if (_locationStatus != null) ...[
+                const SizedBox(height: 4),
+                Text(
+                  _locationStatus!,
+                  style: Theme.of(context).textTheme.bodySmall,
                 ),
               ],
-            ),
-            const SizedBox(height: 4),
-            Card(
-              margin: EdgeInsets.zero,
-              child: Padding(
-                padding: const EdgeInsets.all(12),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+              const SizedBox(height: 6),
+              Card(
+                margin: EdgeInsets.zero,
+                color: cardColor,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  child: Text(
+                    '4. Hafta Özet: Toplam ${_obstacles.length} • En Yakın: ${nearestDist == null ? '-' : '${nearestDist.toStringAsFixed(0)} m'} • '
+                    'Yüksek Güven: $highTrustCount • Oturum: $_sessionReportsCount kayıt / $_sessionVerificationsCount teyit',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 6),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Öncelikli Liste: ${visibleList.length} | Yakın (${_alertThresholdM.toInt()} m): $nearbyCount | '
+                      'Düşük güven: $lowTrustCount | Geçici dolan: $expiredCount',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w600,
+                        color: nearbyCount > 0
+                            ? (_highContrastMode
+                                ? Colors.amber
+                                : Colors.deepOrange.shade800)
+                            : (_highContrastMode
+                                ? Colors.tealAccent
+                                : Colors.teal.shade800),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  OutlinedButton.icon(
+                    onPressed:
+                        visibleList.isEmpty ? null : () => _openVerifyScreen(),
+                    icon: const Icon(Icons.fact_check, size: 18),
+                    label: const Text('Hâlâ Orada mı?'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
                   children: [
-                    const Text(
-                      'Tek Tuşla Hızlı Bildirim',
-                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ChoiceChip(
+                      label: const Text('Tümü'),
+                      selected: _filterType == null,
+                      onSelected: (_) => setState(() => _filterType = null),
                     ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: _obstacleTypes
-                          .map(
-                            (type) => FilledButton.tonal(
-                              onPressed: (_isLoading || _isLocating)
-                                  ? null
-                                  : () => _submitObstacle(overrideType: type),
-                              child: Text(_typeLabel(type)),
-                            ),
-                          )
-                          .toList(),
-                    ),
-                    const SizedBox(height: 12),
-                    const Text(
-                      'Detaylı Bildirim Formu',
-                      style: TextStyle(fontWeight: FontWeight.bold),
-                    ),
-                    const SizedBox(height: 8),
-                    DropdownButtonFormField<String>(
-                      initialValue: _selectedType,
-                      decoration: const InputDecoration(
-                        labelText: 'Engel Tipi',
-                        border: OutlineInputBorder(),
-                      ),
-                      items: _obstacleTypes
-                          .map(
-                            (type) => DropdownMenuItem<String>(
-                              value: type,
-                              child: Text(_typeLabel(type)),
-                            ),
-                          )
-                          .toList(),
-                      onChanged: _isLoading
-                          ? null
-                          : (value) {
-                              if (value != null) {
-                                setState(() => _selectedType = value);
-                              }
-                            },
-                    ),
-                    const SizedBox(height: 8),
-                    TextField(
-                      controller: _descController,
-                      decoration: const InputDecoration(
-                        labelText: 'Açıklama (opsiyonel)',
-                        border: OutlineInputBorder(),
-                      ),
-                    ),
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('Kaydetmeden önce GPS tazele'),
-                      value: _refreshLocationOnSubmit,
-                      onChanged: _isLoading
-                          ? null
-                          : (value) =>
-                              setState(() => _refreshLocationOnSubmit = value),
-                    ),
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('Geçici engel'),
-                      value: _isTemporary,
-                      onChanged: _isLoading
-                          ? null
-                          : (value) => setState(() => _isTemporary = value),
-                    ),
-                    SizedBox(
-                      width: double.infinity,
-                      child: FilledButton.icon(
-                        onPressed: (_isLoading || _isLocating)
-                            ? null
-                            : () => _submitObstacle(),
-                        icon: const Icon(Icons.send),
-                        label: const Text('Formdan Kaydet'),
+                    const SizedBox(width: 8),
+                    ..._obstacleTypes.map(
+                      (type) => Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: ChoiceChip(
+                          label: Text(_typeLabel(type)),
+                          selected: _filterType == type,
+                          onSelected: (_) => setState(
+                            () => _filterType = _filterType == type ? null : type,
+                          ),
+                        ),
                       ),
                     ),
                   ],
                 ),
               ),
-            ),
-            if (_statusMessage != null) ...[
-              const SizedBox(height: 8),
-              Text(
-                _statusMessage!,
-                style: TextStyle(
-                  color: _statusMessage!.contains('hatası') ||
-                          _statusMessage!.contains('gönderilemedi') ||
-                          _statusMessage!.contains('iletilemedi')
-                      ? Colors.red.shade700
-                      : (_isOfflineCache
-                          ? Colors.amber.shade900
-                          : Colors.teal.shade800),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  TextButton(
+                    onPressed: () => setState(
+                      () => _onlyTrustedObstacles = !_onlyTrustedObstacles,
+                    ),
+                    child: Text(
+                      _onlyTrustedObstacles
+                          ? 'Tüm Güven Puanlarını Göster'
+                          : 'Sadece Güvenilir (${_minTrustThreshold.toStringAsFixed(2)}+)',
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () => setState(
+                      () => _hideExpiredTemporary = !_hideExpiredTemporary,
+                    ),
+                    child: Text(
+                      _hideExpiredTemporary
+                          ? 'Süresi Dolanları Göster'
+                          : 'Süresi Dolanları Gizle',
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Card(
+                margin: EdgeInsets.zero,
+                color: cardColor,
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Tek Tuşla Hızlı Bildirim',
+                        style: TextStyle(fontWeight: FontWeight.bold),
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: _obstacleTypes
+                            .map(
+                              (type) => FilledButton.tonal(
+                                onPressed: (_isLoading || _isLocating)
+                                    ? null
+                                    : () => _submitObstacle(overrideType: type),
+                                child: Text(_typeLabel(type)),
+                              ),
+                            )
+                            .toList(),
+                      ),
+                      const SizedBox(height: 12),
+                      const Text(
+                        'Detaylı Bildirim Formu',
+                        style: TextStyle(fontWeight: FontWeight.bold),
+                      ),
+                      const SizedBox(height: 8),
+                      DropdownButtonFormField<String>(
+                        initialValue: _selectedType,
+                        decoration: const InputDecoration(
+                          labelText: 'Engel Tipi',
+                          border: OutlineInputBorder(),
+                        ),
+                        items: _obstacleTypes
+                            .map(
+                              (type) => DropdownMenuItem<String>(
+                                value: type,
+                                child: Text(_typeLabel(type)),
+                              ),
+                            )
+                            .toList(),
+                        onChanged: _isLoading
+                            ? null
+                            : (value) {
+                                if (value != null) {
+                                  setState(() => _selectedType = value);
+                                }
+                              },
+                      ),
+                      const SizedBox(height: 8),
+                      TextField(
+                        controller: _descController,
+                        decoration: const InputDecoration(
+                          labelText: 'Açıklama (opsiyonel)',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Kaydetmeden önce GPS tazele'),
+                        value: _refreshLocationOnSubmit,
+                        onChanged: _isLoading
+                            ? null
+                            : (value) =>
+                                setState(() => _refreshLocationOnSubmit = value),
+                      ),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Geçici engel'),
+                        value: _isTemporary,
+                        onChanged: _isLoading
+                            ? null
+                            : (value) => setState(() => _isTemporary = value),
+                      ),
+                      SizedBox(
+                        width: double.infinity,
+                        child: FilledButton.icon(
+                          onPressed: (_isLoading || _isLocating)
+                              ? null
+                              : () => _submitObstacle(),
+                          icon: const Icon(Icons.send),
+                          label: const Text('Formdan Kaydet'),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
+              if (_statusMessage != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _statusMessage!,
+                  style: TextStyle(
+                    color: _statusMessage!.contains('hatası') ||
+                            _statusMessage!.contains('gönderilemedi') ||
+                            _statusMessage!.contains('iletilemedi')
+                        ? (_highContrastMode ? Colors.redAccent : Colors.red.shade700)
+                        : (_isOfflineCache
+                            ? (_highContrastMode ? Colors.amber : Colors.amber.shade900)
+                            : (_highContrastMode
+                                ? Colors.tealAccent
+                                : Colors.teal.shade800)),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 10),
+              if (_isLoading || _isLocating) const LinearProgressIndicator(),
+              const SizedBox(height: 8),
+              Expanded(
+                child: visibleList.isEmpty
+                    ? const Center(
+                        child: Text('Seçili filtreye uygun engel bulunamadı.'),
+                      )
+                    : ListView.builder(
+                        itemCount: visibleList.length,
+                        itemBuilder: (context, index) {
+                          final item = visibleList[index];
+                          final dist = _distanceFor(item);
+                          final isNear = dist <= _alertThresholdM;
+                          final isExpired = _isExpiredTemporary(item, now);
+                          final isLowTrust = item.trustScore < _minTrustThreshold;
+                          final trend = _approachTrend(item.id);
+                          return Card(
+                            margin: const EdgeInsets.only(bottom: 10),
+                            color: isExpired
+                                ? expiredCardColor
+                                : (isNear ? nearCardColor : cardColor),
+                            child: ListTile(
+                              onTap: () =>
+                                  _openVerifyScreen(initialObstacle: item),
+                              title: Text(
+                                '#${item.id} • ${_typeLabel(item.obstacleType)}'
+                                '${isNear ? ' [YAKIN]' : ''}'
+                                '${isLowTrust ? ' [DÜŞÜK GÜVEN]' : ''}'
+                                '${isExpired ? ' [SÜRESİ DOLDU]' : ''}',
+                                style: const TextStyle(fontWeight: FontWeight.bold),
+                              ),
+                              subtitle: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  if (item.description != null)
+                                    Text(item.description!),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    'Mesafe: ${dist.toStringAsFixed(1)} m ($trend) | '
+                                    'Güven: ${item.trustScore.toStringAsFixed(2)} (${_trustLabel(item.trustScore)}) | '
+                                    '${_ttlSummary(item, now)}',
+                                  ),
+                                  const SizedBox(height: 8),
+                                  Wrap(
+                                    spacing: 8,
+                                    children: [
+                                      FilledButton.tonal(
+                                        onPressed: _isLoading
+                                            ? null
+                                            : () => _sendVerify(
+                                                item.id, 'still_there'),
+                                        child: const Text('Hâlâ Orada'),
+                                      ),
+                                      OutlinedButton(
+                                        onPressed: _isLoading
+                                            ? null
+                                            : () =>
+                                                _sendVerify(item.id, 'cleared'),
+                                        child: const Text('Kalkmış'),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+              ),
             ],
-            const SizedBox(height: 10),
-            if (_isLoading || _isLocating) const LinearProgressIndicator(),
-            const SizedBox(height: 8),
-            Expanded(
-              child: visibleList.isEmpty
-                  ? const Center(
-                      child: Text('Seçili filtreye uygun engel bulunamadı.'),
-                    )
-                  : ListView.builder(
-                      itemCount: visibleList.length,
-                      itemBuilder: (context, index) {
-                        final item = visibleList[index];
-                        final dist = _distanceFor(item);
-                        final isNear = dist <= _alertThresholdM;
-                        final isExpired = _isExpiredTemporary(item, now);
-                        final isLowTrust = item.trustScore < _minTrustThreshold;
-                        return Card(
-                          margin: const EdgeInsets.only(bottom: 10),
-                          color: isExpired
-                              ? Colors.grey.shade200
-                              : (isNear ? Colors.orange.shade50 : null),
-                          child: ListTile(
-                            onTap: () =>
-                                _openVerifyScreen(initialObstacle: item),
-                            title: Text(
-                              '#${item.id} • ${_typeLabel(item.obstacleType)}'
-                              '${isNear ? ' [YAKIN]' : ''}'
-                              '${isLowTrust ? ' [DÜŞÜK GÜVEN]' : ''}'
-                              '${isExpired ? ' [SÜRESİ DOLDU]' : ''}',
-                              style: const TextStyle(fontWeight: FontWeight.bold),
-                            ),
-                            subtitle: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                if (item.description != null)
-                                  Text(item.description!),
-                                const SizedBox(height: 4),
-                                Text(
-                                  'Mesafe: ${dist.toStringAsFixed(1)} m | '
-                                  'Güven: ${item.trustScore.toStringAsFixed(2)} (${_trustLabel(item.trustScore)}) | '
-                                  '${_ttlSummary(item, now)}',
-                                ),
-                                const SizedBox(height: 8),
-                                Wrap(
-                                  spacing: 8,
-                                  children: [
-                                    FilledButton.tonal(
-                                      onPressed: _isLoading
-                                          ? null
-                                          : () => _sendVerify(
-                                              item.id, 'still_there'),
-                                      child: const Text('Hâlâ Orada'),
-                                    ),
-                                    OutlinedButton(
-                                      onPressed: _isLoading
-                                          ? null
-                                          : () =>
-                                              _sendVerify(item.id, 'cleared'),
-                                      child: const Text('Kalkmış'),
-                                    ),
-                                  ],
-                                ),
-                              ],
-                            ),
-                          ),
-                        );
-                      },
-                    ),
-            ),
-          ],
+          ),
         ),
       ),
     );
@@ -859,6 +998,7 @@ class VerifyScreen extends StatefulWidget {
     required this.alertThresholdM,
     required this.trustLabel,
     required this.previewTrustAfter,
+    required this.highContrastMode,
     required this.onVerify,
   });
 
@@ -869,6 +1009,7 @@ class VerifyScreen extends StatefulWidget {
   final double alertThresholdM;
   final String Function(double trustScore) trustLabel;
   final double Function(double current, String outcome) previewTrustAfter;
+  final bool highContrastMode;
   final Future<void> Function(int obstacleId, String outcome) onVerify;
 
   @override
@@ -914,89 +1055,101 @@ class _VerifyScreenState extends State<VerifyScreen> {
     final afterStillThere = widget.previewTrustAfter(target.trustScore, 'still_there');
     final afterCleared = widget.previewTrustAfter(target.trustScore, 'cleared');
 
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('Engel Teyidi — Hâlâ Orada mı?'),
-      ),
-      body: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            DropdownButtonFormField<int>(
-              initialValue: target.id,
-              decoration: const InputDecoration(
-                labelText: 'Teyit Edilecek Engel',
-                border: OutlineInputBorder(),
-              ),
-              items: widget.obstacles
-                  .map(
-                    (item) => DropdownMenuItem<int>(
-                      value: item.id,
-                      child: Text(
-                        '#${item.id} • ${widget.typeLabel(item.obstacleType)} (${widget.distanceFor(item).toStringAsFixed(0)} m)',
-                      ),
-                    ),
-                  )
-                  .toList(),
-              onChanged: _submitting
-                  ? null
-                  : (value) {
-                      if (value != null) {
-                        setState(() => _selectedId = value);
-                      }
-                    },
+    return Theme(
+      data: Theme.of(context).copyWith(
+        scaffoldBackgroundColor: widget.highContrastMode ? Colors.black : null,
+        textTheme: Theme.of(context).textTheme.apply(
+              bodyColor: widget.highContrastMode ? Colors.white : null,
+              displayColor: widget.highContrastMode ? Colors.white : null,
+              fontSizeFactor: widget.highContrastMode ? 1.12 : 1.0,
             ),
-            const SizedBox(height: 16),
-            Card(
-              color: isNear ? Colors.orange.shade50 : null,
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '#${target.id} • ${widget.typeLabel(target.obstacleType)}',
-                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                            fontWeight: FontWeight.bold,
-                          ),
-                    ),
-                    const SizedBox(height: 6),
-                    Text('Mesafe: ${dist.toStringAsFixed(1)} m'),
-                    Text(
-                      'Güven Puanı: ${target.trustScore.toStringAsFixed(2)} (${widget.trustLabel(target.trustScore)})',
-                    ),
-                    Text(
-                      'Tahmini Puan — Hâlâ Orada: ${afterStillThere.toStringAsFixed(2)} | Kalkmış: ${afterCleared.toStringAsFixed(2)}',
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
-                    Text('Mevcut Durum: ${target.status}'),
-                    if (target.description != null &&
-                        target.description!.trim().isNotEmpty) ...[
+      ),
+      child: Scaffold(
+        appBar: AppBar(
+          title: const Text('Engel Teyidi — Hâlâ Orada mı?'),
+        ),
+        body: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              DropdownButtonFormField<int>(
+                initialValue: target.id,
+                decoration: const InputDecoration(
+                  labelText: 'Teyit Edilecek Engel',
+                  border: OutlineInputBorder(),
+                ),
+                items: widget.obstacles
+                    .map(
+                      (item) => DropdownMenuItem<int>(
+                        value: item.id,
+                        child: Text(
+                          '#${item.id} • ${widget.typeLabel(item.obstacleType)} (${widget.distanceFor(item).toStringAsFixed(0)} m)',
+                        ),
+                      ),
+                    )
+                    .toList(),
+                onChanged: _submitting
+                    ? null
+                    : (value) {
+                        if (value != null) {
+                          setState(() => _selectedId = value);
+                        }
+                      },
+              ),
+              const SizedBox(height: 16),
+              Card(
+                color: widget.highContrastMode
+                    ? (isNear ? const Color(0xFF3B2300) : const Color(0xFF1A1A1A))
+                    : (isNear ? Colors.orange.shade50 : null),
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '#${target.id} • ${widget.typeLabel(target.obstacleType)}',
+                        style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                              fontWeight: FontWeight.bold,
+                            ),
+                      ),
                       const SizedBox(height: 6),
-                      Text('Açıklama: ${target.description!}'),
+                      Text('Mesafe: ${dist.toStringAsFixed(1)} m'),
+                      Text(
+                        'Güven Puanı: ${target.trustScore.toStringAsFixed(2)} (${widget.trustLabel(target.trustScore)})',
+                      ),
+                      Text(
+                        'Tahmini Puan — Hâlâ Orada: ${afterStillThere.toStringAsFixed(2)} | Kalkmış: ${afterCleared.toStringAsFixed(2)}',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                      Text('Mevcut Durum: ${target.status}'),
+                      if (target.description != null &&
+                          target.description!.trim().isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        Text('Açıklama: ${target.description!}'),
+                      ],
                     ],
-                  ],
+                  ),
                 ),
               ),
-            ),
-            const Spacer(),
-            FilledButton.icon(
-              onPressed: _submitting ? null : () => _submit('still_there'),
-              icon: const Icon(Icons.warning_amber_rounded),
-              label: Text(
-                'Hâlâ Orada (Tahmini Güven: ${afterStillThere.toStringAsFixed(2)})',
+              const Spacer(),
+              FilledButton.icon(
+                onPressed: _submitting ? null : () => _submit('still_there'),
+                icon: const Icon(Icons.warning_amber_rounded),
+                label: Text(
+                  'Hâlâ Orada (Tahmini Güven: ${afterStillThere.toStringAsFixed(2)})',
+                ),
               ),
-            ),
-            const SizedBox(height: 12),
-            OutlinedButton.icon(
-              onPressed: _submitting ? null : () => _submit('cleared'),
-              icon: const Icon(Icons.check_circle_outline),
-              label: Text(
-                'Engel Kalktı (Tahmini Güven: ${afterCleared.toStringAsFixed(2)})',
+              const SizedBox(height: 12),
+              OutlinedButton.icon(
+                onPressed: _submitting ? null : () => _submit('cleared'),
+                icon: const Icon(Icons.check_circle_outline),
+                label: Text(
+                  'Engel Kalktı (Tahmini Güven: ${afterCleared.toStringAsFixed(2)})',
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
