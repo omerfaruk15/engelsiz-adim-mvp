@@ -55,11 +55,13 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _highContrastMode = false;
   int _sessionReportsCount = 0;
   int _sessionVerificationsCount = 0;
+  String? _lastAlertMessage;
   String? _statusMessage;
   String? _locationStatus;
   DateTime? _lastSyncedAt;
   List<Obstacle> _obstacles = [];
   List<Obstacle> _cachedObstacles = [];
+  final List<String> _alertHistory = [];
   final Map<int, double> _distancesM = {};
   final Map<int, double> _previousDistancesM = {};
   final Map<int, DateTime> _lastAlertAt = {};
@@ -67,12 +69,15 @@ class _HomeScreenState extends State<HomeScreen> {
 
   double _lat = 37.4601;
   double _lon = 30.5901;
-  final double _radiusM = 500;
-  final double _alertThresholdM = 20;
+  double _radiusM = 500;
+  double _alertThresholdM = 20;
   final double _minTrustThreshold = 0.25;
   final Duration _alertCooldown = const Duration(seconds: 25);
   final Duration _temporaryTtl = const Duration(hours: 24);
   final Duration _trackingInterval = const Duration(seconds: 10);
+
+  final List<double> _radiusOptionsM = [250, 500, 1000];
+  final List<double> _thresholdOptionsM = [15, 20, 35];
 
   String _selectedType = 'broken_sidewalk';
   String? _filterType;
@@ -96,6 +101,16 @@ class _HomeScreenState extends State<HomeScreen> {
     _tts.stop();
     _descController.dispose();
     super.dispose();
+  }
+
+  void _resetFiltersAndMessages() {
+    setState(() {
+      _filterType = null;
+      _onlyTrustedObstacles = false;
+      _hideExpiredTemporary = true;
+      _statusMessage = null;
+      _locationStatus = null;
+    });
   }
 
   void _setLiveTracking(bool enabled) {
@@ -241,9 +256,18 @@ class _HomeScreenState extends State<HomeScreen> {
         final meters = dist.round();
         final trend = _approachTrend(item.id);
         final trendText = trend == 'Yaklaşıyorsun' ? 'Yaklaşıyorsun, ' : '';
-        await _speak(
-          'Dikkat, ${trendText}$meters metre ileride ${_typeLabel(item.obstacleType)} var.',
-        );
+        final message =
+            'Dikkat, ${trendText}$meters metre ileride ${_typeLabel(item.obstacleType)} var.';
+        if (mounted) {
+          setState(() {
+            _lastAlertMessage = message;
+            _alertHistory.insert(0, '${_formatSyncTime(now)} • $message');
+            if (_alertHistory.length > 5) {
+              _alertHistory.removeLast();
+            }
+          });
+        }
+        await _speak(message);
         break;
       }
     }
@@ -588,8 +612,23 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
       child: Scaffold(
         appBar: AppBar(
-          title: const Text('Engelsiz Adım — 25. Gün'),
+          title: const Text('Engelsiz Adım — 30. Gün'),
           actions: [
+            IconButton(
+              onPressed: _resetFiltersAndMessages,
+              icon: const Icon(Icons.filter_alt_off),
+              tooltip: 'Filtreleri Sıfırla',
+            ),
+            IconButton(
+              onPressed: _lastAlertMessage == null
+                  ? null
+                  : () {
+                      _vibrateAlert();
+                      _speak(_lastAlertMessage!);
+                    },
+              icon: const Icon(Icons.replay),
+              tooltip: 'Son Uyarıyı Tekrar Oku',
+            ),
             IconButton(
               onPressed: () {
                 final next = !_highContrastMode;
@@ -692,8 +731,7 @@ class _HomeScreenState extends State<HomeScreen> {
               const SizedBox(height: 6),
               Text(
                 'Enlem: ${_lat.toStringAsFixed(6)} | Boylam: ${_lon.toStringAsFixed(6)} | '
-                'Takip: ${_liveTrackingEnabled ? '${_trackingInterval.inSeconds}sn Açık' : 'Kapalı'} | '
-                'Kontrast: ${_highContrastMode ? 'Yüksek' : 'Standart'}',
+                'Yarıçap: ${_radiusM.toInt()} m | Eşik: ${_alertThresholdM.toInt()} m',
                 style: Theme.of(context).textTheme.bodySmall,
               ),
               if (_locationStatus != null) ...[
@@ -703,6 +741,54 @@ class _HomeScreenState extends State<HomeScreen> {
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
               ],
+              if (_lastAlertMessage != null) ...[
+                const SizedBox(height: 4),
+                Text(
+                  'Son Uyarı: $_lastAlertMessage',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                ),
+              ],
+              const SizedBox(height: 6),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    const Text('Yarıçap: '),
+                    ..._radiusOptionsM.map(
+                      (r) => Padding(
+                        padding: const EdgeInsets.only(right: 6),
+                        child: ChoiceChip(
+                          label: Text('${r.toInt()} m'),
+                          selected: _radiusM == r,
+                          onSelected: _isLoading
+                              ? null
+                              : (_) async {
+                                  setState(() => _radiusM = r);
+                                  await _refreshAll();
+                                },
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    const Text('Eşik: '),
+                    ..._thresholdOptionsM.map(
+                      (t) => Padding(
+                        padding: const EdgeInsets.only(right: 6),
+                        child: ChoiceChip(
+                          label: Text('${t.toInt()} m'),
+                          selected: _alertThresholdM == t,
+                          onSelected: (_) async {
+                            setState(() => _alertThresholdM = t);
+                            await _announceNearbyObstacles();
+                          },
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
               const SizedBox(height: 6),
               Card(
                 margin: EdgeInsets.zero,
@@ -710,7 +796,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                   child: Text(
-                    '4. Hafta Özet: Toplam ${_obstacles.length} • En Yakın: ${nearestDist == null ? '-' : '${nearestDist.toStringAsFixed(0)} m'} • '
+                    '30. Gün Özet: Toplam ${_obstacles.length} • En Yakın: ${nearestDist == null ? '-' : '${nearestDist.toStringAsFixed(0)} m'} • '
                     'Yüksek Güven: $highTrustCount • Oturum: $_sessionReportsCount kayıt / $_sessionVerificationsCount teyit',
                     style: Theme.of(context).textTheme.bodySmall?.copyWith(
                           fontWeight: FontWeight.w600,
@@ -718,6 +804,13 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ),
               ),
+              if (_alertHistory.isNotEmpty) ...[
+                const SizedBox(height: 4),
+                Text(
+                  'Uyarı Geçmişi (${_alertHistory.length}): ${_alertHistory.first}',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
               const SizedBox(height: 6),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -952,6 +1045,12 @@ class _HomeScreenState extends State<HomeScreen> {
                                     'Mesafe: ${dist.toStringAsFixed(1)} m ($trend) | '
                                     'Güven: ${item.trustScore.toStringAsFixed(2)} (${_trustLabel(item.trustScore)}) | '
                                     '${_ttlSummary(item, now)}',
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    'Durum: ${item.status} | '
+                                    'Konum: ${item.latitude.toStringAsFixed(5)}, ${item.longitude.toStringAsFixed(5)}',
+                                    style: Theme.of(context).textTheme.bodySmall,
                                   ),
                                   const SizedBox(height: 8),
                                   Wrap(
