@@ -43,10 +43,12 @@ class _HomeScreenState extends State<HomeScreen> {
   String? _statusMessage;
   String? _locationStatus;
   List<Obstacle> _obstacles = [];
+  final Map<int, double> _distancesM = {};
 
   double _lat = 37.4601;
   double _lon = 30.5901;
   final double _radiusM = 500;
+  final double _alertThresholdM = 20;
 
   String _selectedType = 'broken_sidewalk';
   final List<String> _obstacleTypes = [
@@ -83,6 +85,36 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  double _distanceFor(Obstacle item) {
+    if (_distancesM.containsKey(item.id)) {
+      return _distancesM[item.id]!;
+    }
+    return Geolocator.distanceBetween(
+      _lat,
+      _lon,
+      item.latitude,
+      item.longitude,
+    );
+  }
+
+  void _recalculateDistances() {
+    final nextMap = <int, double>{};
+    for (final item in _obstacles) {
+      nextMap[item.id] = Geolocator.distanceBetween(
+        _lat,
+        _lon,
+        item.latitude,
+        item.longitude,
+      );
+    }
+    final sorted = List<Obstacle>.from(_obstacles)
+      ..sort((a, b) => (nextMap[a.id] ?? 0).compareTo(nextMap[b.id] ?? 0));
+    _distancesM
+      ..clear()
+      ..addAll(nextMap);
+    _obstacles = sorted;
+  }
+
   Future<void> _initScreen() async {
     await _fetchCurrentLocation(refreshAfter: false);
     await _refreshAll();
@@ -100,6 +132,7 @@ class _HomeScreenState extends State<HomeScreen> {
         if (mounted) {
           setState(() {
             _locationStatus = 'Konum servisi kapalı; varsayılan konum kullanılıyor.';
+            _recalculateDistances();
           });
         }
         return;
@@ -114,6 +147,7 @@ class _HomeScreenState extends State<HomeScreen> {
         if (mounted) {
           setState(() {
             _locationStatus = 'Konum izni reddedildi; varsayılan konum kullanılıyor.';
+            _recalculateDistances();
           });
         }
         return;
@@ -123,6 +157,7 @@ class _HomeScreenState extends State<HomeScreen> {
         if (mounted) {
           setState(() {
             _locationStatus = 'Konum izni kalıcı reddedildi; ayarlardan izin verin.';
+            _recalculateDistances();
           });
         }
         return;
@@ -139,6 +174,7 @@ class _HomeScreenState extends State<HomeScreen> {
           _lat = position.latitude;
           _lon = position.longitude;
           _locationStatus = 'Canlı GPS konumu alındı.';
+          _recalculateDistances();
         });
       }
 
@@ -149,6 +185,7 @@ class _HomeScreenState extends State<HomeScreen> {
       if (mounted) {
         setState(() {
           _locationStatus = 'GPS alınamadı: $e';
+          _recalculateDistances();
         });
       }
     } finally {
@@ -175,6 +212,7 @@ class _HomeScreenState extends State<HomeScreen> {
         setState(() {
           _isHealthy = healthy;
           _obstacles = items;
+          _recalculateDistances();
         });
       }
     } catch (e) {
@@ -257,9 +295,13 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final nearbyCount = _obstacles
+        .where((item) => _distanceFor(item) <= _alertThresholdM)
+        .length;
+
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Engelsiz Adım — 10. Gün'),
+        title: const Text('Engelsiz Adım — 11. Gün'),
         actions: [
           IconButton(
             onPressed: (_isLoading || _isLocating)
@@ -307,6 +349,14 @@ class _HomeScreenState extends State<HomeScreen> {
                 style: Theme.of(context).textTheme.bodySmall,
               ),
             ],
+            const SizedBox(height: 4),
+            Text(
+              'Yakınlık Eşiği (${_alertThresholdM.toInt()} m): $nearbyCount engel',
+              style: TextStyle(
+                fontWeight: FontWeight.w600,
+                color: nearbyCount > 0 ? Colors.deepOrange.shade800 : Colors.teal.shade800,
+              ),
+            ),
             const SizedBox(height: 10),
             Card(
               margin: EdgeInsets.zero,
@@ -424,11 +474,14 @@ class _HomeScreenState extends State<HomeScreen> {
                       itemCount: _obstacles.length,
                       itemBuilder: (context, index) {
                         final item = _obstacles[index];
+                        final dist = _distanceFor(item);
+                        final isNear = dist <= _alertThresholdM;
                         return Card(
                           margin: const EdgeInsets.only(bottom: 10),
+                          color: isNear ? Colors.orange.shade50 : null,
                           child: ListTile(
                             title: Text(
-                              '#${item.id} • ${_typeLabel(item.obstacleType)}',
+                              '#${item.id} • ${_typeLabel(item.obstacleType)}${isNear ? ' [YAKIN]' : ''}',
                               style: const TextStyle(fontWeight: FontWeight.bold),
                             ),
                             subtitle: Column(
@@ -438,9 +491,9 @@ class _HomeScreenState extends State<HomeScreen> {
                                   Text(item.description!),
                                 const SizedBox(height: 4),
                                 Text(
+                                  'Mesafe: ${dist.toStringAsFixed(1)} m | '
                                   'Güven: ${item.trustScore.toStringAsFixed(2)} | '
-                                  'Durum: ${item.status}'
-                                  '${item.distanceM != null ? ' | Mesafe: ${item.distanceM!.toStringAsFixed(1)} m' : ''}',
+                                  'Durum: ${item.status}',
                                 ),
                                 const SizedBox(height: 8),
                                 Wrap(
