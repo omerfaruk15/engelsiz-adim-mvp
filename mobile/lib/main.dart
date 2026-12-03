@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_tts/flutter_tts.dart';
 import 'package:geolocator/geolocator.dart';
 import 'models/obstacle.dart';
 import 'services/api_service.dart';
@@ -33,6 +34,7 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   final ApiService _api = ApiService();
+  final FlutterTts _tts = FlutterTts();
   final TextEditingController _descController = TextEditingController();
 
   bool _isHealthy = false;
@@ -40,10 +42,12 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _isLocating = false;
   bool _isTemporary = false;
   bool _refreshLocationOnSubmit = true;
+  bool _voiceEnabled = true;
   String? _statusMessage;
   String? _locationStatus;
   List<Obstacle> _obstacles = [];
   final Map<int, double> _distancesM = {};
+  final Set<int> _spokenObstacleIds = {};
 
   double _lat = 37.4601;
   double _lon = 30.5901;
@@ -61,13 +65,46 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void initState() {
     super.initState();
+    _initTts();
     _initScreen();
   }
 
   @override
   void dispose() {
+    _tts.stop();
     _descController.dispose();
     super.dispose();
+  }
+
+  Future<void> _initTts() async {
+    try {
+      await _tts.setLanguage('tr-TR');
+      await _tts.setSpeechRate(0.5);
+      await _tts.setPitch(1.0);
+    } catch (_) {}
+  }
+
+  Future<void> _speak(String text) async {
+    if (!_voiceEnabled) return;
+    try {
+      await _tts.stop();
+      await _tts.speak(text);
+    } catch (_) {}
+  }
+
+  Future<void> _announceNearbyObstacles() async {
+    if (!_voiceEnabled) return;
+    for (final item in _obstacles) {
+      final dist = _distanceFor(item);
+      if (dist <= _alertThresholdM && !_spokenObstacleIds.contains(item.id)) {
+        _spokenObstacleIds.add(item.id);
+        final meters = dist.round();
+        await _speak(
+          'Dikkat, $meters metre ileride ${_typeLabel(item.obstacleType)} var.',
+        );
+        break;
+      }
+    }
   }
 
   String _typeLabel(String type) {
@@ -113,6 +150,9 @@ class _HomeScreenState extends State<HomeScreen> {
       ..clear()
       ..addAll(nextMap);
     _obstacles = sorted;
+    _spokenObstacleIds.removeWhere(
+      (id) => (nextMap[id] ?? (_alertThresholdM + 1)) > _alertThresholdM,
+    );
   }
 
   Future<void> _initScreen() async {
@@ -134,6 +174,7 @@ class _HomeScreenState extends State<HomeScreen> {
             _locationStatus = 'Konum servisi kapalı; varsayılan konum kullanılıyor.';
             _recalculateDistances();
           });
+          await _announceNearbyObstacles();
         }
         return;
       }
@@ -149,6 +190,7 @@ class _HomeScreenState extends State<HomeScreen> {
             _locationStatus = 'Konum izni reddedildi; varsayılan konum kullanılıyor.';
             _recalculateDistances();
           });
+          await _announceNearbyObstacles();
         }
         return;
       }
@@ -159,6 +201,7 @@ class _HomeScreenState extends State<HomeScreen> {
             _locationStatus = 'Konum izni kalıcı reddedildi; ayarlardan izin verin.';
             _recalculateDistances();
           });
+          await _announceNearbyObstacles();
         }
         return;
       }
@@ -176,6 +219,7 @@ class _HomeScreenState extends State<HomeScreen> {
           _locationStatus = 'Canlı GPS konumu alındı.';
           _recalculateDistances();
         });
+        await _announceNearbyObstacles();
       }
 
       if (refreshAfter) {
@@ -187,6 +231,7 @@ class _HomeScreenState extends State<HomeScreen> {
           _locationStatus = 'GPS alınamadı: $e';
           _recalculateDistances();
         });
+        await _announceNearbyObstacles();
       }
     } finally {
       if (mounted) {
@@ -214,6 +259,7 @@ class _HomeScreenState extends State<HomeScreen> {
           _obstacles = items;
           _recalculateDistances();
         });
+        await _announceNearbyObstacles();
       }
     } catch (e) {
       if (mounted) {
@@ -301,8 +347,21 @@ class _HomeScreenState extends State<HomeScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Engelsiz Adım — 11. Gün'),
+        title: const Text('Engelsiz Adım — 12. Gün'),
         actions: [
+          IconButton(
+            onPressed: () {
+              final next = !_voiceEnabled;
+              setState(() => _voiceEnabled = next);
+              if (next) {
+                _speak('Sesli uyarı aktif.');
+              } else {
+                _tts.stop();
+              }
+            },
+            icon: Icon(_voiceEnabled ? Icons.volume_up : Icons.volume_off),
+            tooltip: _voiceEnabled ? 'Sesli Uyarıyı Kapat' : 'Sesli Uyarıyı Aç',
+          ),
           IconButton(
             onPressed: (_isLoading || _isLocating)
                 ? null
@@ -351,7 +410,7 @@ class _HomeScreenState extends State<HomeScreen> {
             ],
             const SizedBox(height: 4),
             Text(
-              'Yakınlık Eşiği (${_alertThresholdM.toInt()} m): $nearbyCount engel',
+              'Yakınlık Eşiği (${_alertThresholdM.toInt()} m): $nearbyCount engel | Sesli Uyarı: ${_voiceEnabled ? 'Açık' : 'Kapalı'}',
               style: TextStyle(
                 fontWeight: FontWeight.w600,
                 color: nearbyCount > 0 ? Colors.deepOrange.shade800 : Colors.teal.shade800,
