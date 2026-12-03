@@ -39,6 +39,7 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _isLoading = false;
   bool _isLocating = false;
   bool _isTemporary = false;
+  bool _refreshLocationOnSubmit = true;
   String? _statusMessage;
   String? _locationStatus;
   List<Obstacle> _obstacles = [];
@@ -198,26 +199,35 @@ class _HomeScreenState extends State<HomeScreen> {
       _statusMessage = null;
     });
 
+    if (_refreshLocationOnSubmit) {
+      await _fetchCurrentLocation(refreshAfter: false);
+    }
+
     final trimmedDesc = _descController.text.trim();
+    final effectiveTemporary =
+        _isTemporary || typeToSend == 'parked_car' || typeToSend == 'construction';
 
     try {
       await _api.createObstacle(
         obstacleType: typeToSend,
         latitude: _lat,
         longitude: _lon,
-        isTemporary: _isTemporary || typeToSend == 'parked_car' || typeToSend == 'construction',
+        isTemporary: effectiveTemporary,
         description: trimmedDesc.isEmpty ? null : trimmedDesc,
       );
       _descController.clear();
       await _refreshAll();
       if (mounted) {
-        setState(() => _statusMessage = 'Bildirim kaydedildi: ${_typeLabel(typeToSend)}.');
+        setState(() {
+          _statusMessage =
+              'PostgreSQL kaydı tamam (${_typeLabel(typeToSend)} • ${_lat.toStringAsFixed(5)}, ${_lon.toStringAsFixed(5)}).';
+        });
       }
     } catch (e) {
       if (mounted) {
         setState(() {
           _isLoading = false;
-          _statusMessage = 'Ekleme hatası: $e';
+          _statusMessage = 'API kayıt hatası (POST /obstacles): $e';
         });
       }
     }
@@ -249,7 +259,7 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Engelsiz Adım — 9. Gün'),
+        title: const Text('Engelsiz Adım — 10. Gün'),
         actions: [
           IconButton(
             onPressed: (_isLoading || _isLocating)
@@ -316,7 +326,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       children: _obstacleTypes
                           .map(
                             (type) => FilledButton.tonal(
-                              onPressed: _isLoading
+                              onPressed: (_isLoading || _isLocating)
                                   ? null
                                   : () => _submitObstacle(overrideType: type),
                               child: Text(_typeLabel(type)),
@@ -362,6 +372,15 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,
+                      title: const Text('Kaydetmeden önce GPS tazele'),
+                      value: _refreshLocationOnSubmit,
+                      onChanged: _isLoading
+                          ? null
+                          : (value) =>
+                              setState(() => _refreshLocationOnSubmit = value),
+                    ),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
                       title: const Text('Geçici engel'),
                       value: _isTemporary,
                       onChanged: _isLoading
@@ -371,7 +390,9 @@ class _HomeScreenState extends State<HomeScreen> {
                     SizedBox(
                       width: double.infinity,
                       child: FilledButton.icon(
-                        onPressed: _isLoading ? null : () => _submitObstacle(),
+                        onPressed: (_isLoading || _isLocating)
+                            ? null
+                            : () => _submitObstacle(),
                         icon: const Icon(Icons.send),
                         label: const Text('Formdan Kaydet'),
                       ),
@@ -385,7 +406,7 @@ class _HomeScreenState extends State<HomeScreen> {
               Text(
                 _statusMessage!,
                 style: TextStyle(
-                  color: _statusMessage!.contains('hata')
+                  color: _statusMessage!.contains('hatası')
                       ? Colors.red.shade700
                       : Colors.teal.shade800,
                 ),
