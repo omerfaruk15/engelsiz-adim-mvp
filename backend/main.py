@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Literal, Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Path, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
@@ -13,15 +13,20 @@ load_dotenv()
 
 DATABASE_URL = os.getenv(
     "DATABASE_URL",
-    "postgresql+psycopg://postgres:pgpass123@localhost:5432/accessibility_db",
+    "postgresql+psycopg://postgres:pgpass123@127.0.0.1:5432/accessibility_db",
 )
 
-engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+engine = create_engine(
+    DATABASE_URL,
+    pool_pre_ping=True,
+    connect_args={"connect_timeout": 5},
+)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
-app = FastAPI(title="Engelsiz Adim API", version="0.2.0")
+app = FastAPI(title="Engelsiz Adim API", version="0.3.0")
 
 ObstacleType = Literal["broken_sidewalk", "illegal_parking", "missing_ramp", "road_work"]
+VerificationOutcome = Literal["still_there", "cleared"]
 
 
 class ObstacleCreate(BaseModel):
@@ -30,7 +35,12 @@ class ObstacleCreate(BaseModel):
     longitude: float = Field(..., ge=-180.0, le=180.0)
     is_temporary: bool = False
     description: Optional[str] = Field(default=None, max_length=500)
-    reporter_id: Optional[int] = None
+    reporter_id: Optional[int] = Field(default=None, ge=1)
+
+
+class VerificationCreate(BaseModel):
+    outcome: VerificationOutcome
+    user_id: Optional[int] = Field(default=None, ge=1)
 
 
 def haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -172,3 +182,88 @@ def get_nearby_obstacles(
         return {"count": len(nearby), "radius_m": radius_m, "items": nearby}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to fetch nearby obstacles: {exc}")
+
+
+@app.post("/obstacles/{obstacle_id}/verify", status_code=201)
+def verify_obstacle(
+    payload: VerificationCreate,
+    obstacle_id: int = Path(..., ge=1),
+):
+    now = datetime.now(timezone.utc)
+    delta = 0.25 if payload.outcome == "still_there" else -0.30
+
+    select_sql = text(
+        """
+        SELECT id, trust_score, status
+        FROM obstacles
+        WHERE id = :obstacle_id
+        """
+    )
+    insert_verify_sql = text(
+        """
+        INSERT INTO verifications (obstacle_id, user_id, outcome, created_at)
+        VALUES (:obstacle_id, :user_id, :outcome, :now)
+        RETURNING id, obstacle_id, user_id, outcome, created_at
+        """
+    )
+    update_obstacle_sql = text(
+        """
+        UPDATE obstacles
+        SET trust_score = :new_score,
+            status = :new_status,
+            last_verified_at = :now
+        WHERE id = :obstacle_id
+        RETURNING id, trust_score, status, last_verified_at
+        """
+    )
+
+    try:
+        with SessionLocal() as db:
+            obstacle = db.execute(select_sql, {"obstacle_id": obstacle_id}).mappings().first()
+            if obstacle is None:
+                raise HTTPException(status_code=404, detail="Obstacle not found")
+
+            current_score = float(obstacle["trust_score"])
+            new_score = round(min(99.99, max(0.0, current_score + delta)), 2)
+
+            if payload.outcome == "cleared" and new_score <= 0.20:
+                new_status = "cleared"
+            else:
+                new_status = obstacle["status"]
+
+            verification_row = (
+                db.execute(
+                    insert_verify_sql,
+                    {
+                        "obstacle_id": obstacle_id,
+                        "user_id": payload.user_id,
+                        "outcome": payload.outcome,
+                        "now": now,
+                    },
+                )
+                .mappings()
+                .one()
+            )
+            updated_obstacle = (
+                db.execute(
+                    update_obstacle_sql,
+                    {
+                        "obstacle_id": obstacle_id,
+                        "new_score": new_score,
+                        "new_status": new_status,
+                        "now": now,
+                    },
+                )
+                .mappings()
+                .one()
+            )
+            db.commit()
+
+        return {
+            "verification": dict(verification_row),
+            "obstacle": dict(updated_obstacle),
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to verify obstacle: {exc}")
