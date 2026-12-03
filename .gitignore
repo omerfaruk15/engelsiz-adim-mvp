@@ -1,0 +1,24 @@
+﻿# Python / FastAPI
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.venv/
+.env
+
+# Flutter / Dart
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+build/
+*.iml
+*.ipr
+*.iws
+.idea/
+android/.gradle/
+android/local.properties
+
+# OS / Editor
+.DS_Store
+Thumbs.db
