@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:geolocator/geolocator.dart';
 import 'models/obstacle.dart';
 import 'services/api_service.dart';
 
@@ -36,11 +37,13 @@ class _HomeScreenState extends State<HomeScreen> {
 
   bool _isHealthy = false;
   bool _isLoading = false;
+  bool _isLocating = false;
   String? _statusMessage;
+  String? _locationStatus;
   List<Obstacle> _obstacles = [];
 
-  final double _lat = 37.4601;
-  final double _lon = 30.5901;
+  double _lat = 37.4601;
+  double _lon = 30.5901;
   final double _radiusM = 500;
 
   String _selectedType = 'broken_sidewalk';
@@ -54,13 +57,88 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void initState() {
     super.initState();
-    _refreshAll();
+    _initScreen();
   }
 
   @override
   void dispose() {
     _descController.dispose();
     super.dispose();
+  }
+
+  Future<void> _initScreen() async {
+    await _fetchCurrentLocation(refreshAfter: false);
+    await _refreshAll();
+  }
+
+  Future<void> _fetchCurrentLocation({bool refreshAfter = true}) async {
+    setState(() {
+      _isLocating = true;
+      _locationStatus = null;
+    });
+
+    try {
+      final serviceEnabled = await Geolocator.isLocationServiceEnabled();
+      if (!serviceEnabled) {
+        if (mounted) {
+          setState(() {
+            _locationStatus = 'Konum servisi kapalı; varsayılan konum kullanılıyor.';
+          });
+        }
+        return;
+      }
+
+      var permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+      }
+
+      if (permission == LocationPermission.denied) {
+        if (mounted) {
+          setState(() {
+            _locationStatus = 'Konum izni reddedildi; varsayılan konum kullanılıyor.';
+          });
+        }
+        return;
+      }
+
+      if (permission == LocationPermission.deniedForever) {
+        if (mounted) {
+          setState(() {
+            _locationStatus = 'Konum izni kalıcı reddedildi; ayarlardan izin verin.';
+          });
+        }
+        return;
+      }
+
+      final position = await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+        ),
+      );
+
+      if (mounted) {
+        setState(() {
+          _lat = position.latitude;
+          _lon = position.longitude;
+          _locationStatus = 'Canlı GPS konumu alındı.';
+        });
+      }
+
+      if (refreshAfter) {
+        await _refreshAll();
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _locationStatus = 'GPS alınamadı: $e';
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isLocating = false);
+      }
+    }
   }
 
   Future<void> _refreshAll() async {
@@ -76,15 +154,19 @@ class _HomeScreenState extends State<HomeScreen> {
         lon: _lon,
         radiusM: _radiusM,
       );
-      setState(() {
-        _isHealthy = healthy;
-        _obstacles = items;
-      });
+      if (mounted) {
+        setState(() {
+          _isHealthy = healthy;
+          _obstacles = items;
+        });
+      }
     } catch (e) {
-      setState(() {
-        _isHealthy = false;
-        _statusMessage = 'Bağlantı hatası: $e';
-      });
+      if (mounted) {
+        setState(() {
+          _isHealthy = false;
+          _statusMessage = 'Bağlantı hatası: $e';
+        });
+      }
     } finally {
       if (mounted) {
         setState(() => _isLoading = false);
@@ -149,8 +231,15 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Engelsiz Adım — 7. Gün'),
+        title: const Text('Engelsiz Adım — 8. Gün'),
         actions: [
+          IconButton(
+            onPressed: (_isLoading || _isLocating)
+                ? null
+                : () => _fetchCurrentLocation(refreshAfter: true),
+            icon: const Icon(Icons.my_location),
+            tooltip: 'Konumu Güncelle',
+          ),
           IconButton(
             onPressed: _isLoading ? null : _refreshAll,
             icon: const Icon(Icons.refresh),
@@ -180,9 +269,16 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             const SizedBox(height: 6),
             Text(
-              'Konum: $_lat, $_lon | Yarıçap: ${_radiusM.toInt()} m',
+              'Enlem: ${_lat.toStringAsFixed(6)} | Boylam: ${_lon.toStringAsFixed(6)} | Yarıçap: ${_radiusM.toInt()} m',
               style: Theme.of(context).textTheme.bodySmall,
             ),
+            if (_locationStatus != null) ...[
+              const SizedBox(height: 4),
+              Text(
+                _locationStatus!,
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ],
             const SizedBox(height: 10),
             Card(
               margin: EdgeInsets.zero,
@@ -251,7 +347,7 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             ],
             const SizedBox(height: 10),
-            if (_isLoading) const LinearProgressIndicator(),
+            if (_isLoading || _isLocating) const LinearProgressIndicator(),
             const SizedBox(height: 8),
             Expanded(
               child: _obstacles.isEmpty
