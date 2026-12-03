@@ -32,6 +32,7 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   final ApiService _api = ApiService();
+  final TextEditingController _descController = TextEditingController();
 
   bool _isHealthy = false;
   bool _isLoading = false;
@@ -42,10 +43,24 @@ class _HomeScreenState extends State<HomeScreen> {
   final double _lon = 30.5901;
   final double _radiusM = 500;
 
+  String _selectedType = 'broken_sidewalk';
+  final List<String> _obstacleTypes = [
+    'broken_sidewalk',
+    'construction',
+    'parked_car',
+    'steep_slope',
+  ];
+
   @override
   void initState() {
     super.initState();
     _refreshAll();
+  }
+
+  @override
+  void dispose() {
+    _descController.dispose();
+    super.dispose();
   }
 
   Future<void> _refreshAll() async {
@@ -77,20 +92,23 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  Future<void> _addSampleObstacle() async {
+  Future<void> _submitObstacle() async {
     setState(() {
       _isLoading = true;
       _statusMessage = null;
     });
 
+    final trimmedDesc = _descController.text.trim();
+
     try {
       await _api.createObstacle(
-        obstacleType: 'broken_sidewalk',
+        obstacleType: _selectedType,
         latitude: _lat,
         longitude: _lon,
         isTemporary: false,
-        description: 'Flutter üzerinden eklenen test engeli',
+        description: trimmedDesc.isEmpty ? null : trimmedDesc,
       );
+      _descController.clear();
       await _refreshAll();
       if (mounted) {
         setState(() => _statusMessage = 'Yeni engel eklendi.');
@@ -131,7 +149,7 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Engelsiz Adım — 6. Gün İstemci'),
+        title: const Text('Engelsiz Adım — 7. Gün'),
         actions: [
           IconButton(
             onPressed: _isLoading ? null : _refreshAll,
@@ -139,11 +157,6 @@ class _HomeScreenState extends State<HomeScreen> {
             tooltip: 'Yenile',
           ),
         ],
-      ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: _isLoading ? null : _addSampleObstacle,
-        icon: const Icon(Icons.add_location_alt),
-        label: const Text('Test Engel Ekle'),
       ),
       body: Padding(
         padding: const EdgeInsets.all(16),
@@ -170,6 +183,62 @@ class _HomeScreenState extends State<HomeScreen> {
               'Konum: $_lat, $_lon | Yarıçap: ${_radiusM.toInt()} m',
               style: Theme.of(context).textTheme.bodySmall,
             ),
+            const SizedBox(height: 10),
+            Card(
+              margin: EdgeInsets.zero,
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Yeni Engel Bildir',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    const SizedBox(height: 8),
+                    DropdownButtonFormField<String>(
+                      initialValue: _selectedType,
+                      decoration: const InputDecoration(
+                        labelText: 'Engel Tipi',
+                        border: OutlineInputBorder(),
+                      ),
+                      items: _obstacleTypes
+                          .map(
+                            (type) => DropdownMenuItem<String>(
+                              value: type,
+                              child: Text(type),
+                            ),
+                          )
+                          .toList(),
+                      onChanged: _isLoading
+                          ? null
+                          : (value) {
+                              if (value != null) {
+                                setState(() => _selectedType = value);
+                              }
+                            },
+                    ),
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: _descController,
+                      decoration: const InputDecoration(
+                        labelText: 'Açıklama (opsiyonel)',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton.icon(
+                        onPressed: _isLoading ? null : _submitObstacle,
+                        icon: const Icon(Icons.send),
+                        label: const Text('Engeli Kaydet'),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
             if (_statusMessage != null) ...[
               const SizedBox(height: 8),
               Text(
@@ -181,7 +250,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               ),
             ],
-            const SizedBox(height: 12),
+            const SizedBox(height: 10),
             if (_isLoading) const LinearProgressIndicator(),
             const SizedBox(height: 8),
             Expanded(
