@@ -38,6 +38,7 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _isHealthy = false;
   bool _isLoading = false;
   bool _isLocating = false;
+  bool _isTemporary = false;
   String? _statusMessage;
   String? _locationStatus;
   List<Obstacle> _obstacles = [];
@@ -49,9 +50,9 @@ class _HomeScreenState extends State<HomeScreen> {
   String _selectedType = 'broken_sidewalk';
   final List<String> _obstacleTypes = [
     'broken_sidewalk',
-    'construction',
     'parked_car',
-    'steep_slope',
+    'missing_ramp',
+    'construction',
   ];
 
   @override
@@ -64,6 +65,21 @@ class _HomeScreenState extends State<HomeScreen> {
   void dispose() {
     _descController.dispose();
     super.dispose();
+  }
+
+  String _typeLabel(String type) {
+    switch (type) {
+      case 'broken_sidewalk':
+        return 'Kırık Kaldırım';
+      case 'parked_car':
+        return 'Park İhlali';
+      case 'missing_ramp':
+        return 'Rampa Eksikliği';
+      case 'construction':
+        return 'Yol Çalışması';
+      default:
+        return type;
+    }
   }
 
   Future<void> _initScreen() async {
@@ -174,8 +190,10 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  Future<void> _submitObstacle() async {
+  Future<void> _submitObstacle({String? overrideType}) async {
+    final typeToSend = overrideType ?? _selectedType;
     setState(() {
+      _selectedType = typeToSend;
       _isLoading = true;
       _statusMessage = null;
     });
@@ -184,16 +202,16 @@ class _HomeScreenState extends State<HomeScreen> {
 
     try {
       await _api.createObstacle(
-        obstacleType: _selectedType,
+        obstacleType: typeToSend,
         latitude: _lat,
         longitude: _lon,
-        isTemporary: false,
+        isTemporary: _isTemporary || typeToSend == 'parked_car' || typeToSend == 'construction',
         description: trimmedDesc.isEmpty ? null : trimmedDesc,
       );
       _descController.clear();
       await _refreshAll();
       if (mounted) {
-        setState(() => _statusMessage = 'Yeni engel eklendi.');
+        setState(() => _statusMessage = 'Bildirim kaydedildi: ${_typeLabel(typeToSend)}.');
       }
     } catch (e) {
       if (mounted) {
@@ -231,7 +249,7 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Engelsiz Adım — 8. Gün'),
+        title: const Text('Engelsiz Adım — 9. Gün'),
         actions: [
           IconButton(
             onPressed: (_isLoading || _isLocating)
@@ -288,7 +306,27 @@ class _HomeScreenState extends State<HomeScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     const Text(
-                      'Yeni Engel Bildir',
+                      'Tek Tuşla Hızlı Bildirim',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: _obstacleTypes
+                          .map(
+                            (type) => FilledButton.tonal(
+                              onPressed: _isLoading
+                                  ? null
+                                  : () => _submitObstacle(overrideType: type),
+                              child: Text(_typeLabel(type)),
+                            ),
+                          )
+                          .toList(),
+                    ),
+                    const SizedBox(height: 12),
+                    const Text(
+                      'Detaylı Bildirim Formu',
                       style: TextStyle(fontWeight: FontWeight.bold),
                     ),
                     const SizedBox(height: 8),
@@ -302,7 +340,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           .map(
                             (type) => DropdownMenuItem<String>(
                               value: type,
-                              child: Text(type),
+                              child: Text(_typeLabel(type)),
                             ),
                           )
                           .toList(),
@@ -322,13 +360,20 @@ class _HomeScreenState extends State<HomeScreen> {
                         border: OutlineInputBorder(),
                       ),
                     ),
-                    const SizedBox(height: 10),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Geçici engel'),
+                      value: _isTemporary,
+                      onChanged: _isLoading
+                          ? null
+                          : (value) => setState(() => _isTemporary = value),
+                    ),
                     SizedBox(
                       width: double.infinity,
                       child: FilledButton.icon(
-                        onPressed: _isLoading ? null : _submitObstacle,
+                        onPressed: _isLoading ? null : () => _submitObstacle(),
                         icon: const Icon(Icons.send),
-                        label: const Text('Engeli Kaydet'),
+                        label: const Text('Formdan Kaydet'),
                       ),
                     ),
                   ],
@@ -362,7 +407,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           margin: const EdgeInsets.only(bottom: 10),
                           child: ListTile(
                             title: Text(
-                              '#${item.id} • ${item.obstacleType}',
+                              '#${item.id} • ${_typeLabel(item.obstacleType)}',
                               style: const TextStyle(fontWeight: FontWeight.bold),
                             ),
                             subtitle: Column(
