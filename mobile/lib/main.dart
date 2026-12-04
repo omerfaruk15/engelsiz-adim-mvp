@@ -8,6 +8,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'models/obstacle.dart';
 import 'services/api_service.dart';
 import 'services/offline_queue.dart';
+import 'services/privacy_service.dart';
+import 'services/report_guard.dart';
+import 'screens/map_screen.dart';
+import 'screens/more_screen.dart';
 
 void main() {
   runZonedGuarded(() {
@@ -147,6 +151,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _bootstrap() async {
     await _loadPrefs();
     await _queue.load();
+    await _ensureConsent();
     await _initTts();
     if (_mode == null && mounted) {
       await _askMode();
@@ -163,6 +168,60 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   // ---------------------------------------------------------------- ayarlar
+
+  Future<void> _ensureConsent() async {
+    if (await PrivacyService.hasConsent() || !mounted) return;
+    final accepted = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Gizlilik ve Konum'),
+        content: const SingleChildScrollView(
+          child: Text(PrivacyService.summary),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Reddet ve Çık'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Kabul Et'),
+          ),
+        ],
+      ),
+    );
+    if (accepted == true) {
+      await PrivacyService.setConsent(true);
+    } else {
+      SystemNavigator.pop();
+    }
+  }
+
+  void _openMap() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => MapScreen(
+          api: _api,
+          lat: _lat,
+          lon: _lon,
+          radiusM: _radiusM,
+          obstacles: List<Obstacle>.of(_obstacles),
+          typeLabel: _typeLabel,
+          highContrast: _highContrast,
+          voiceEnabled: _voiceEnabled,
+        ),
+      ),
+    );
+  }
+
+  void _openMore() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => MoreScreen(lat: _lat, lon: _lon),
+      ),
+    );
+  }
 
   Future<void> _loadPrefs() async {
     try {
@@ -646,6 +705,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     bool temporary = false,
   }) async {
     if (_isLoading) return;
+    final blocked = ReportGuard.check(type, _lat, _lon);
+    if (blocked != null) {
+      _setStatus(blocked, warn: true);
+      return;
+    }
     setState(() => _isLoading = true);
     _setStatus(null);
     final gotFix = await _updateLocationOnce();
@@ -1133,6 +1197,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         appBar: AppBar(
           title: const Text('Engelsiz Adım'),
           actions: [
+            IconButton(
+              tooltip: 'Harita',
+              icon: const Icon(Icons.map),
+              onPressed: _openMap,
+            ),
+            IconButton(
+              tooltip: 'Acil Durum ve Gizlilik',
+              icon: const Icon(Icons.sos),
+              onPressed: _openMore,
+            ),
             IconButton(
               tooltip: _highContrast
                   ? 'Yüksek Kontrastı Kapat'
