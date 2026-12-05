@@ -6,7 +6,7 @@ class ApiService {
   // Windows / Chrome / Edge için 127.0.0.1; Android emülatörde gerekirse 10.0.2.2 kullanılır.
   final String baseUrl;
 
-  ApiService({this.baseUrl = 'http://127.0.0.1:8000'});
+  ApiService({this.baseUrl = 'https://engelsizadim-api-e0gxe4gth8gcdbbe.spaincentral-01.azurewebsites.net'});
 
   Future<bool> checkHealth() async {
     final uri = Uri.parse('$baseUrl/health');

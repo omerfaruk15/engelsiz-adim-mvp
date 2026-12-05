@@ -22,3 +22,7 @@ android/local.properties
 # OS / Editor
 .DS_Store
 Thumbs.db
+
+*.env
+*.zip
+*.dump

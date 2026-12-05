@@ -11,10 +11,17 @@ from sqlalchemy.orm import sessionmaker
 
 load_dotenv()
 
+from dotenv import load_dotenv
+
+load_dotenv()
+
 DATABASE_URL = os.getenv(
     "DATABASE_URL",
-    "postgresql+psycopg://postgres:pgpass123@127.0.0.1:5432/accessibility_db",
+    None,
 )
+
+if not DATABASE_URL:
+    raise RuntimeError('DATABASE_URL ortam degiskeni tanimli degil')
 
 engine = create_engine(
     DATABASE_URL,
